@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>TapHouse</title>
+  <meta name="description" content="Tap an NFC tag, keep the whole household in sync.">
+  <meta name="theme-color" content="#0f766e">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="TapHouse">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/icon-192.png">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <main id="app" aria-live="polite"></main>
+  <nav id="tabs" hidden>
+    <a href="#home" data-tab="home"><span>🏠</span>Home</a>
+    <a href="#lists" data-tab="lists"><span>🛒</span>Lists</a>
+    <a href="#activity" data-tab="activity"><span>🕑</span>Activity</a>
+    <a href="#setup" data-tab="setup"><span>⚙️</span>Setup</a>
+  </nav>
+  <dialog id="sheet"><div id="sheet-body"></div></dialog>
+  <div id="toast" role="status" hidden></div>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
