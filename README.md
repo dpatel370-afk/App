@@ -62,7 +62,10 @@ npm test           # API tests
 Phones need to reach the server over **HTTPS** for push notifications, writing tags from Android
 and installing to the home screen. Any small host with a persistent disk will do. For example:
 
-- **Docker** (Fly.io, Railway, a VPS…): `docker build -t taphouse .` then run it with a volume
+- **Railway** (easiest, all in the browser): New Project → Deploy from GitHub repo → pick this repo.
+  Right-click the service → **Attach Volume** at `/app/data`. Under Settings → Networking, click
+  **Generate Domain**. Under Variables, set `PUBLIC_URL` to that `https://…up.railway.app` address.
+- **Docker anywhere else** (Fly.io, a VPS…): `docker build -t taphouse .` then run it with a volume
   mounted at `/app/data`.
 - **A Raspberry Pi or always-on computer at home**, published with Cloudflare Tunnel or Tailscale Funnel for HTTPS.
 
