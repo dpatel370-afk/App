@@ -6,6 +6,8 @@ const tabs = $('#tabs');
 const sheet = $('#sheet');
 const sheetBody = $('#sheet-body');
 const TOKEN_KEY = 'taphouse.token';
+const TZ = Intl.DateTimeFormat().resolvedOptions().timeZone;
+const SLOT_GRACE_MINUTES = 60;
 
 let state = null;        // last /api/state payload
 let tapResult = null;    // result of the tag tap that opened this page
@@ -15,8 +17,8 @@ const TEMPLATES = [
   { icon: '🥛', name: 'Out of milk', type: 'list', item: 'Milk', notify: false },
   { icon: '🥚', name: 'Out of eggs', type: 'list', item: 'Eggs', notify: false },
   { icon: '☕', name: 'Out of coffee', type: 'list', item: 'Coffee', notify: false },
-  { icon: '💊', name: 'Dog meds', type: 'task', intervalHours: 12, guardMinutes: 120 },
-  { icon: '🐕', name: 'Fed the dog', type: 'task', intervalHours: 12, guardMinutes: 120 },
+  { icon: '💊', name: 'Dog meds', type: 'task', guardMinutes: 120, slots: [{ name: 'Morning', time: '08:00' }, { name: 'Evening', time: '20:00' }] },
+  { icon: '🐕', name: 'Fed the dog', type: 'task', guardMinutes: 120, slots: [{ name: 'Breakfast', time: '07:30' }, { name: 'Dinner', time: '18:00' }] },
   { icon: '🚶', name: 'Walked the dog', type: 'task', intervalHours: 8, guardMinutes: 30 },
   { icon: '🗑️', name: 'Trash out', type: 'task', intervalHours: 168, guardMinutes: 60 },
   { icon: '🪴', name: 'Watered plants', type: 'task', intervalHours: 72, guardMinutes: 60 },
@@ -49,6 +51,9 @@ function duration(ms) {
 }
 
 const clock = (ts) => new Date(ts).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+const slotMinutes = (time) => Number(time.slice(0, 2)) * 60 + Number(time.slice(3, 5));
+const slotClock = (time) => new Date(2000, 0, 1, ...time.split(':').map(Number)).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+const localDate = () => new Date().toLocaleDateString('en-CA');
 const memberById = (id) => state?.members.find((m) => m.id === id);
 const nameOf = (id) => (id === state?.me.id ? 'You' : memberById(id)?.name ?? 'Someone');
 const tagUrl = (id) => `${location.origin}/t/${id}`;
@@ -85,7 +90,7 @@ async function api(path, { method, body } = {}) {
 }
 
 async function refresh() {
-  state = await api('/api/state');
+  state = await api(`/api/state?tz=${encodeURIComponent(TZ)}`);
   return state;
 }
 
@@ -107,6 +112,11 @@ function connectLive() {
   source.addEventListener('changed', scheduleRefresh);
   source.addEventListener('open', scheduleRefresh); // catch up after reconnects
 }
+
+// Keep due/overdue badges current even when nothing else changes.
+setInterval(() => {
+  if (document.visibilityState === 'visible' && state && currentTab() === 'home' && !tapResult && !sheet.open) scheduleRefresh();
+}, 60_000);
 
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible' && state) scheduleRefresh();
@@ -242,7 +252,7 @@ function renderOnboarding(pendingTag) {
 
 async function performTap(tagId, { force = false, fromApp = false } = {}) {
   try {
-    const res = await api(`/api/tags/${tagId}/tap`, { body: { force, via: fromApp ? 'app' : 'tag' } });
+    const res = await api(`/api/tags/${tagId}/tap`, { body: { force, via: fromApp ? 'app' : 'tag', tz: TZ } });
     await refresh();
     // In-app taps that succeed just toast; anything needing attention gets the full screen.
     if (fromApp && res.outcome === 'done') toast(res.message, { label: 'Undo', run: () => undo(res.event.id) });
@@ -292,7 +302,32 @@ function renderTapResult() {
 
 // ---------- home board ----------
 
+/** Today's slots for a task with daily times, each marked done / missed / upcoming. */
+function slotsNow(tag) {
+  const fresh = tag.today?.date === localDate();
+  const d = new Date();
+  const nowMin = d.getHours() * 60 + d.getMinutes();
+  return tag.config.slots.map((slot) => {
+    const done = fresh ? tag.today.slots.find((x) => x.name === slot.name)?.done : null;
+    const min = slotMinutes(slot.time);
+    return { ...slot, done, missed: !done && nowMin > min + SLOT_GRACE_MINUTES, dueSoon: !done && nowMin >= min - SLOT_GRACE_MINUTES && nowMin <= min + SLOT_GRACE_MINUTES };
+  });
+}
+
+function slotStatus(tag) {
+  const slots = slotsNow(tag);
+  const chips = slots.map((sl) => (sl.done
+    ? `<span class="pill ok">✓ ${esc(sl.name)} · ${esc(nameOf(sl.done.member_id))} ${clock(sl.done.created_at)}</span>`
+    : `<span class="pill ${sl.missed ? 'danger' : sl.dueSoon ? 'warn' : 'plain'}">${esc(sl.name)} · ${sl.missed ? 'missed' : slotClock(sl.time)}</span>`)).join(' ');
+  const missed = slots.filter((sl) => sl.missed);
+  if (missed.length) return { rank: 0, cls: 'overdue', chips, summary: `${missed.map((sl) => sl.name).join(' & ')} not done yet` };
+  if (slots.some((sl) => sl.dueSoon)) return { rank: 1, cls: 'due-soon', chips, summary: 'Due now' };
+  const done = slots.filter((sl) => sl.done).length;
+  return { rank: done === slots.length ? 3 : 2, chips, summary: done === slots.length ? 'All done for today' : `${done} of ${slots.length} done today` };
+}
+
 function taskStatus(tag) {
+  if (tag.config.slots?.length) return slotStatus(tag);
   const last = tag.lastEvent;
   const interval = tag.config.intervalHours * 3600_000;
   if (!interval) return { rank: 3, pill: last ? '' : '<span class="pill plain">Not done yet</span>' };
@@ -311,7 +346,8 @@ function renderHome() {
   const overdue = tasks.filter((x) => x.s.rank === 0).length;
 
   app.innerHTML = `
-    <h1>${esc(state.household.name)}</h1>
+    <div class="row"><h1 class="grow">${esc(state.household.name)}</h1>
+      ${state.tags.length ? '<button class="sm secondary" id="add-tag" aria-label="Add a tag">＋ Add</button>' : ''}</div>
     ${overdue ? `<p class="pill danger">${overdue} overdue</p>` : ''}
     ${state.tags.length === 0 ? `
       <div class="card empty">
@@ -326,8 +362,11 @@ function renderHome() {
           <div class="icon">${esc(t.icon)}</div>
           <div class="grow">
             <div class="title">${esc(t.name)}</div>
+            ${s.chips ? `
+            <div class="small muted">${esc(s.summary)}</div>
+            <div class="slots">${s.chips}</div>` : `
             <div class="small muted">${t.lastEvent ? `${esc(nameOf(t.lastEvent.member_id))} · ${timeAgo(t.lastEvent.created_at)} (${clock(t.lastEvent.created_at)})` : 'Never logged'}</div>
-            <div style="margin-top:6px">${s.pill}</div>
+            <div style="margin-top:6px">${s.pill}</div>`}
           </div>
           <button class="sm" data-tap="${esc(t.id)}" aria-label="Mark ${esc(t.name)} done">Done</button>
         </div>
@@ -361,6 +400,7 @@ function renderHome() {
     ${state.events.length ? `<h2>Latest</h2><div class="card feed">${state.events.slice(0, 4).map(eventRow).join('')}</div>` : ''}`;
 
   $('#first-tag')?.addEventListener('click', () => openTagEditor());
+  $('#add-tag')?.addEventListener('click', () => openTagEditor());
 }
 
 // ---------- lists ----------
@@ -459,6 +499,7 @@ const TYPE_LABEL = { list: 'Adds to a list', task: 'Logs a task', status: 'Cycle
 
 function describeTag(t) {
   if (t.type === 'list') return `Adds “${t.config.item}” to ${state.lists.find((l) => l.id === t.config.listId)?.name ?? 'a deleted list'}`;
+  if (t.type === 'task' && t.config.slots?.length) return `Daily at ${t.config.slots.map((sl) => `${slotClock(sl.time)} (${sl.name})`).join(', ')}`;
   if (t.type === 'task') return t.config.intervalHours ? `Logs a task · repeats every ${duration(t.config.intervalHours * 3600_000)}` : 'Logs a task';
   return t.config.states.join(' → ');
 }
@@ -541,8 +582,9 @@ sheet.addEventListener('click', (e) => { if (e.target === sheet) closeSheet(); }
 function openTagEditor(existing) {
   const editing = !!existing;
   let draft = existing
-    ? { ...existing, ...existing.config }
+    ? { slots: [], ...existing, ...existing.config }
     : null;
+  if (draft) draft.useSlots = draft.slots.length > 0;
 
   const draw = () => {
     if (!draft) {
@@ -553,7 +595,9 @@ function openTagEditor(existing) {
       sheetBody.querySelectorAll('[data-template]').forEach((b) => {
         b.onclick = () => {
           const t = TEMPLATES[b.dataset.template];
-          draft = { notify: true, listId: state.lists[0]?.id, item: '', intervalHours: 0, guardMinutes: 30, states: ['Started', 'Done'], ...t };
+          draft = { notify: true, listId: state.lists[0]?.id, item: '', intervalHours: 0, guardMinutes: 30, states: ['Started', 'Done'], slots: [], ...t };
+          draft.slots = draft.slots.map((sl) => ({ ...sl }));
+          draft.useSlots = draft.slots.length > 0;
           if (t.name === 'Custom tag') draft.name = '';
           draw();
         };
@@ -579,9 +623,19 @@ function openTagEditor(existing) {
           <p class="hint">If it's already on the list, tapping again won't add a duplicate.</p>` : ''}
         ${draft.type === 'task' ? `
           <label for="t-interval">Repeats</label>
-          <select id="t-interval">${[[0, 'No schedule'], [4, 'Every 4 hours'], [8, 'Every 8 hours'], [12, 'Twice a day'], [24, 'Daily'], [48, 'Every 2 days'], [72, 'Every 3 days'], [168, 'Weekly'], [336, 'Every 2 weeks'], [720, 'Monthly']]
-            .map(([v, l]) => `<option value="${v}" ${Number(draft.intervalHours) === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
-          <p class="hint">Shows when it's due or overdue on the home screen.</p>
+          <select id="t-interval">${[['times', 'At set times each day']].concat([[0, 'No schedule'], [4, 'Every 4 hours'], [8, 'Every 8 hours'], [12, 'Twice a day'], [24, 'Daily'], [48, 'Every 2 days'], [72, 'Every 3 days'], [168, 'Weekly'], [336, 'Every 2 weeks'], [720, 'Monthly']])
+            .map(([v, l]) => `<option value="${v}" ${draft.useSlots ? (v === 'times' ? 'selected' : '') : Number(draft.intervalHours) === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
+          ${draft.useSlots ? `
+            <div class="stack" id="t-slots" style="margin-top:10px">${draft.slots.map((sl, i) => `
+              <div class="row slot-row">
+                <input class="slot-name grow" value="${esc(sl.name)}" maxlength="20" placeholder="e.g. Morning" aria-label="Name">
+                <input class="slot-time" type="time" value="${esc(sl.time)}" style="width:8.5rem" aria-label="Time">
+                <button type="button" class="ghost sm" data-del-slot="${i}" aria-label="Remove">✕</button>
+              </div>`).join('')}
+            </div>
+            <button type="button" class="ghost sm" id="t-add-slot">＋ Add a time</button>
+            <p class="hint">Each tap checks off the time closest to now, like the morning or evening dose. Home shows what's done today and flags anything missed.</p>`
+          : `<p class="hint">Shows when it's due or overdue on the home screen.</p>`}
           <label for="t-guard">Warn if someone already did it within</label>
           <select id="t-guard">${[[0, 'Never warn'], [5, '5 minutes'], [30, '30 minutes'], [60, '1 hour'], [120, '2 hours'], [240, '4 hours'], [480, '8 hours']]
             .map(([v, l]) => `<option value="${v}" ${Number(draft.guardMinutes) === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
@@ -602,10 +656,26 @@ function openTagEditor(existing) {
       draft.name = $('#t-name').value;
       draft.notify = $('#t-notify').checked;
       if ($('#t-item')) { draft.item = $('#t-item').value; draft.listId = $('#t-list').value; }
-      if ($('#t-interval')) { draft.intervalHours = Number($('#t-interval').value); draft.guardMinutes = Number($('#t-guard').value); }
+      if ($('#t-interval')) {
+        draft.useSlots = $('#t-interval').value === 'times';
+        if (!draft.useSlots) draft.intervalHours = Number($('#t-interval').value);
+        draft.guardMinutes = Number($('#t-guard').value);
+        if ($('#t-slots')) {
+          draft.slots = [...sheetBody.querySelectorAll('.slot-row')].map((row) => ({ name: row.querySelector('.slot-name').value.trim(), time: row.querySelector('.slot-time').value }));
+        }
+      }
       if ($('#t-states')) draft.states = $('#t-states').value.split('\n').map((s) => s.trim()).filter(Boolean);
     };
     sheetBody.querySelectorAll('[data-type]').forEach((b) => { b.onclick = () => { capture(); draft.type = b.dataset.type; draw(); }; });
+    $('#t-interval')?.addEventListener('change', () => {
+      capture();
+      if (draft.useSlots && !draft.slots.length) draft.slots = [{ name: 'Morning', time: '08:00' }, { name: 'Evening', time: '20:00' }];
+      draw();
+    });
+    $('#t-add-slot')?.addEventListener('click', () => { capture(); draft.slots.push({ name: '', time: '12:00' }); draw(); });
+    sheetBody.querySelectorAll('[data-del-slot]').forEach((b) => {
+      b.onclick = () => { capture(); draft.slots.splice(Number(b.dataset.delSlot), 1); draw(); };
+    });
     $('#t-delete')?.addEventListener('click', async () => {
       if (!confirm(`Delete “${existing.name}”? Its history stays in the activity feed.`)) return;
       await api(`/api/tags/${existing.id}`, { method: 'DELETE' });
@@ -615,7 +685,9 @@ function openTagEditor(existing) {
       e.preventDefault();
       capture();
       const config = draft.type === 'list' ? { listId: draft.listId, item: draft.item }
-        : draft.type === 'task' ? { intervalHours: draft.intervalHours, guardMinutes: draft.guardMinutes }
+        : draft.type === 'task' ? (draft.useSlots
+          ? { guardMinutes: draft.guardMinutes, slots: draft.slots.filter((sl) => sl.name || sl.time) }
+          : { intervalHours: draft.intervalHours, guardMinutes: draft.guardMinutes })
           : { states: draft.states };
       const body = { name: draft.name, icon: draft.icon, type: draft.type, config, notify: draft.notify };
       try {

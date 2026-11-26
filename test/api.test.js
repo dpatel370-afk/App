@@ -134,3 +134,60 @@ test('QR endpoint returns an SVG encoding the tag URL', async () => {
   assert.match(res.headers.get('content-type'), /svg/);
   assert.match(await res.text(), /<svg/);
 });
+
+test('task with daily times fills the nearest slot and warns before a double dose', async () => {
+  let fakeNow = Date.parse('2026-11-26T13:05:00Z'); // 8:05am in New York
+  const db = openDb(':memory:');
+  const srv = createApp({ db, live: createLiveHub(), push: { publicKey: null, notifyOthers: async () => {} }, clock: () => fakeNow }).listen(0);
+  await new Promise((r) => srv.once('listening', r));
+  const url = `http://127.0.0.1:${srv.address().port}`;
+  const call = async (path, token, body) => {
+    const res = await fetch(url + path, {
+      method: body ? 'POST' : 'GET',
+      headers: { 'Content-Type': 'application/json', ...(token && { Authorization: `Bearer ${token}` }) },
+      body: body && JSON.stringify(body),
+    });
+    return res.json();
+  };
+  try {
+    const { token } = await call('/api/households', null, { memberName: 'Sam' });
+    const { id } = await call('/api/tags', token, {
+      name: 'Dog meds', type: 'task',
+      config: { guardMinutes: 0, slots: [{ name: 'Evening', time: '20:00' }, { name: 'Morning', time: '08:00' }] },
+    });
+    const tz = 'America/New_York';
+    const tap = (extra = {}) => call(`/api/tags/${id}/tap`, token, { tz, ...extra });
+
+    const morning = await tap();
+    assert.equal(morning.outcome, 'done');
+    assert.equal(morning.message, 'Dog meds: Morning ✓');
+
+    fakeNow += 30 * 60_000; // 8:35am: tapping again is a likely double dose
+    const dup = await tap();
+    assert.equal(dup.outcome, 'duplicate');
+    assert.equal(dup.detail, 'Morning by you');
+
+    fakeNow = Date.parse('2026-11-27T01:10:00Z'); // 8:10pm
+    const state = await call(`/api/state?tz=${encodeURIComponent(tz)}`, token);
+    const today = state.tags[0].today;
+    assert.deepEqual(today.slots.map((sl) => [sl.name, !!sl.done]), [['Morning', true], ['Evening', false]]);
+
+    assert.equal((await tap()).message, 'Dog meds: Evening ✓');
+    const allDone = await tap();
+    assert.equal(allDone.outcome, 'duplicate');
+    assert.equal(allDone.message, "All of today's Dog meds is done");
+    assert.equal((await tap({ force: true })).message, 'Dog meds: extra ✓');
+
+    fakeNow = Date.parse('2026-11-27T13:00:00Z'); // next morning: a fresh day
+    assert.equal((await tap()).message, 'Dog meds: Morning ✓');
+  } finally {
+    srv.close();
+  }
+});
+
+test('daily times are validated', async () => {
+  const { me } = await household();
+  const bad = (slots) => api('/api/tags', { token: me, body: { name: 'X', type: 'task', config: { slots } } });
+  assert.equal((await bad([{ name: 'Morning', time: '8am' }])).status, 400);
+  assert.equal((await bad([{ name: 'A', time: '08:00' }, { name: 'a', time: '09:00' }])).status, 400);
+});

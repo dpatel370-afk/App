@@ -72,6 +72,8 @@ a { color: var(--accent); }
 .tile .title { font-weight: 650; }
 .tile.overdue { border-color: var(--danger); background: linear-gradient(var(--danger-soft), var(--card) 70%); }
 .tile.due-soon { border-color: var(--warn); }
+.slots { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.slots .pill { font-weight: 600; }
 
 .pill {
   display: inline-block; padding: 2px 10px; border-radius: 999px;

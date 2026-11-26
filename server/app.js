@@ -9,6 +9,7 @@ const PUBLIC_DIR = fileURLToPath(new URL('../public', import.meta.url));
 const MEMBER_COLORS = ['#2563eb', '#db2777', '#059669', '#d97706', '#7c3aed', '#0891b2'];
 const INVITE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const DEFAULT_GUARD_MINUTES = 30;
+const SLOT_GRACE_MINUTES = 60;
 
 class HttpError extends Error {
   constructor(status, message) {
@@ -32,6 +33,25 @@ function optionalText(value, fallback, max = 80) {
   return typeof value === 'string' && value.trim() ? value.trim().slice(0, max) : fallback;
 }
 
+function safeTimeZone(tz) {
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: tz });
+    return tz;
+  } catch {
+    return 'UTC';
+  }
+}
+
+/** Calendar date (YYYY-MM-DD) and minutes since midnight for ts in the given time zone. */
+function localClock(ts, tz) {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-CA', {
+    timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  }).formatToParts(new Date(ts)).map((p) => [p.type, p.value]));
+  return { date: `${parts.year}-${parts.month}-${parts.day}`, minutes: Number(parts.hour) * 60 + Number(parts.minute) };
+}
+
+const slotMinutes = (time) => Number(time.slice(0, 2)) * 60 + Number(time.slice(3, 5));
+
 /** Tiny fixed-window rate limiter for unauthenticated endpoints. */
 function rateLimit({ windowMs, max }) {
   const hits = new Map();
@@ -43,7 +63,8 @@ function rateLimit({ windowMs, max }) {
   };
 }
 
-export function createApp({ db, live, push, publicUrl }) {
+export function createApp({ db, live, push, publicUrl, clock = Date.now }) {
+  const now = clock;
   const app = express();
   app.set('trust proxy', true);
   app.use(express.json({ limit: '32kb' }));
@@ -67,6 +88,7 @@ export function createApp({ db, live, push, publicUrl }) {
     tags: db.prepare('SELECT * FROM tags WHERE household_id = ? ORDER BY created_at'),
     tag: db.prepare('SELECT * FROM tags WHERE id = ? AND household_id = ?'),
     lastTagEvent: db.prepare('SELECT * FROM events WHERE tag_id = ? ORDER BY created_at DESC LIMIT 1'),
+    tagEventsSince: db.prepare('SELECT * FROM events WHERE tag_id = ? AND created_at > ? ORDER BY created_at'),
     events: db.prepare('SELECT * FROM events WHERE household_id = ? ORDER BY created_at DESC LIMIT ?'),
     event: db.prepare('SELECT * FROM events WHERE id = ? AND household_id = ?'),
     insertEvent: db.prepare(`INSERT INTO events (id, household_id, member_id, tag_id, kind, message, meta, created_at)
@@ -100,8 +122,23 @@ export function createApp({ db, live, push, publicUrl }) {
     return e && { ...e, meta: typeof e.meta === 'string' ? JSON.parse(e.meta) : e.meta };
   }
 
-  function serializeTag(t) {
-    return { ...t, config: JSON.parse(t.config), notify: !!t.notify, lastEvent: serializeEvent(q.lastTagEvent.get(t.id)) };
+  function serializeTag(t, tz = 'UTC') {
+    const config = JSON.parse(t.config);
+    return {
+      ...t, config, notify: !!t.notify, lastEvent: serializeEvent(q.lastTagEvent.get(t.id)),
+      ...(config.slots?.length && { today: slotsToday(t.id, config, tz) }),
+    };
+  }
+
+  /** For a task with daily times: which of today's slots are done, in the household's local time. */
+  function slotsToday(tagId, config, tz) {
+    const { date, minutes } = localClock(now(), tz);
+    const events = q.tagEventsSince.all(tagId, now() - 36 * 3600_000).map(serializeEvent)
+      .filter((e) => e.meta.date === date && e.meta.slot);
+    return {
+      date, minutes,
+      slots: config.slots.map((slot) => ({ ...slot, done: events.find((e) => e.meta.slot === slot.name) ?? null })),
+    };
   }
 
   function changed(householdId, reason) {
@@ -130,7 +167,15 @@ export function createApp({ db, live, push, publicUrl }) {
       const guardMinutes = config.guardMinutes == null ? DEFAULT_GUARD_MINUTES : Number(config.guardMinutes);
       if (intervalHours < 0 || intervalHours > 24 * 90) throw new HttpError(400, 'Repeat interval is out of range');
       if (!(guardMinutes >= 0 && guardMinutes <= 24 * 60)) throw new HttpError(400, 'Double-tap guard is out of range');
-      return { intervalHours, guardMinutes };
+      const slots = Array.isArray(config.slots) ? config.slots.map((slot) => ({
+        name: text(slot?.name, 'Time name', 20),
+        time: /^([01]\d|2[0-3]):[0-5]\d$/.test(slot?.time) ? slot.time : (() => { throw new HttpError(400, 'Times must look like 08:00'); })(),
+      })) : [];
+      if (slots.length > 8) throw new HttpError(400, 'A task can have at most 8 times a day');
+      if (new Set(slots.map((sl) => sl.name.toLowerCase())).size !== slots.length) throw new HttpError(400, 'Each time needs a different name');
+      slots.sort((a, b) => a.time.localeCompare(b.time));
+      // Daily times replace the "every N hours" schedule.
+      return slots.length ? { intervalHours: 0, guardMinutes, slots } : { intervalHours, guardMinutes };
     }
     if (type === 'status') {
       const states = Array.isArray(config.states) ? config.states.map((s) => optionalText(s, '', 40)).filter(Boolean) : [];
@@ -220,7 +265,7 @@ export function createApp({ db, live, push, publicUrl }) {
       members: q.members.all(h.id),
       lists: q.lists.all(h.id),
       items: q.items.all(h.id, recentlyDone),
-      tags: q.tags.all(h.id).map(serializeTag),
+      tags: q.tags.all(h.id).map((t) => serializeTag(t, safeTimeZone(req.query.tz))),
       events: q.events.all(h.id, 100).map(serializeEvent),
       vapidPublicKey: push.publicKey,
     });
@@ -367,6 +412,7 @@ export function createApp({ db, live, push, publicUrl }) {
     const config = JSON.parse(tag.config);
     const member = req.member;
     const via = req.body?.via === 'app' ? 'app' : 'tag';
+    const tz = safeTimeZone(req.body?.tz);
     const memberName = (id) => q.member.get(id, req.householdId)?.name ?? 'Someone';
 
     if (tag.type === 'list') {
@@ -402,6 +448,7 @@ export function createApp({ db, live, push, publicUrl }) {
           since: last.created_at,
         });
       }
+      if (config.slots?.length) return tapSlot({ req, res, tag, config, member, via, tz, memberName });
       const event = logEvent(member, { tagId: tag.id, kind: 'task_done', message: `logged ${tag.name}`, meta: { via } });
       notify(member, tag, `${tag.icon} ${tag.name} — done`, `${member.name} just took care of it`);
       changed(req.householdId, 'tap');
@@ -419,6 +466,39 @@ export function createApp({ db, live, push, publicUrl }) {
     changed(req.householdId, 'tap');
     res.json({ outcome: 'done', tag: serializeTag({ ...tag, state: next }), event, message: `${tag.name}: ${config.states[next]}` });
   });
+
+  /**
+   * A task with daily times (e.g. Morning 08:00 / Evening 20:00). A tap fills the slot nearest
+   * to now. If that slot is already done, it's probably a double dose, so warn first;
+   * "log anyway" then fills a missed slot, or records an extra one.
+   */
+  function tapSlot({ req, res, tag, config, member, via, tz, memberName }) {
+    const today = slotsToday(tag.id, config, tz);
+    const distance = (slot) => Math.abs(slotMinutes(slot.time) - today.minutes);
+    const nearest = [...today.slots].sort((a, b) => distance(a) - distance(b))[0];
+    const who = (e) => (e.member_id === member.id ? 'you' : memberName(e.member_id));
+
+    if (nearest.done && !req.body?.force) {
+      const allDone = today.slots.every((sl) => sl.done);
+      return res.json({
+        outcome: 'duplicate', tag: serializeTag(tag, tz),
+        message: allDone ? `All of today's ${tag.name} is done` : `${tag.name} (${nearest.name}) was already done`,
+        detail: `${nearest.name} by ${who(nearest.done)}`,
+        since: nearest.done.created_at,
+      });
+    }
+    const slot = nearest.done ? [...today.slots].filter((sl) => !sl.done).sort((a, b) => distance(a) - distance(b))[0] : nearest;
+    const label = slot ? slot.name : 'extra';
+    const event = logEvent(member, {
+      tagId: tag.id, kind: 'task_done', message: `logged ${tag.name} (${label})`,
+      meta: { via, ...(slot && { slot: slot.name, date: today.date }) },
+    });
+    const remaining = today.slots.filter((sl) => !sl.done && sl !== slot).map((sl) => sl.name);
+    notify(member, tag, `${tag.icon} ${tag.name} (${label}) — done`,
+      `${member.name} took care of it${remaining.length ? ` · still to do today: ${remaining.join(', ')}` : ' · all done for today'}`);
+    changed(req.householdId, 'tap');
+    return res.json({ outcome: 'done', tag: serializeTag(tag, tz), event, message: `${tag.name}: ${label} ✓` });
+  }
 
   app.post('/api/events/:id/undo', auth, (req, res) => {
     const event = serializeEvent(q.event.get(req.params.id, req.householdId));
