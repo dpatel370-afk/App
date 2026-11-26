@@ -1,6 +1,6 @@
 // Service worker: push notifications plus an offline fallback for the app shell.
-const CACHE = 'taphouse-v1';
-const SHELL = ['/', '/index.html', '/app.js', '/styles.css', '/icon.svg', '/manifest.webmanifest'];
+const CACHE = 'taphouse-v2';
+const SHELL = ['/', '/index.html', '/app.js', '/upkeep.js', '/car.js', '/styles.css', '/icon.svg', '/manifest.webmanifest'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));

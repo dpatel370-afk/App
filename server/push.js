@@ -25,11 +25,16 @@ export function createPush({ db, dataDir, subject }) {
   const subsFor = db.prepare(`
     SELECT s.endpoint, s.keys FROM push_subscriptions s
     JOIN members m ON m.id = s.member_id
-    WHERE m.household_id = ? AND m.id != ?`);
+    WHERE m.household_id = ? AND m.id IS NOT ?`);
   const removeSub = db.prepare('DELETE FROM push_subscriptions WHERE endpoint = ?');
 
   return {
     publicKey: keys?.publicKey ?? null,
+
+    /** Notify everyone in the household, e.g. for reminders nobody triggered. */
+    notifyAll(householdId, payload) {
+      return this.notifyOthers(householdId, null, payload);
+    },
 
     /** Notify everyone in the household except the member who acted. */
     async notifyOthers(householdId, actorId, payload) {

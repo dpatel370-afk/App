@@ -10,9 +10,21 @@ for the whole household, and everyone else sees it straight away:
 | the fridge         | **Add to a list** | Adds “Milk” to Groceries. It won't add a duplicate if it's already there. |
 | the dog's pill box | **Log a task**    | Logs “Dog meds” and pings your partner. If they already did it in the last 2 hours, you get a warning before it's logged again. |
 | the washing machine | **Cycle a status** | Moves Laundry through Washing → In the dryer → Ready to fold → Put away |
+| the car's dashboard | **Car log**       | Opens a quick form: what you did, at how many miles, what it cost |
 
 The app also has a home board (what's due or overdue, current statuses, list counts), shared lists
 you can edit by hand, an activity feed with undo, and push notifications.
+
+**Upkeep** tracks chores that come around every few weeks or months (sweep the stairs monthly,
+clean the couch every 2 months) and yearly seasonal ones (cover the outdoor spigots by Nov 1,
+start the sprinklers by Apr 15), with a built-in list of spring-cleaning and winter-prep ideas.
+Everyone gets a push reminder when one comes due, only between 9am and 8pm local time.
+
+**Car** tracks maintenance by miles, by time, or both, whichever comes first (oil every 5,000 mi
+or 6 months, wipers every 12 months). Snap a photo of a receipt and it's itemized and
+categorized for you to check, then counted in spending by category. Receipts are read on the
+server with Tesseract OCR, so no account or API key is needed. Setting `ANTHROPIC_API_KEY`
+switches reading to Claude, which handles crumpled or faded receipts better.
 
 ## How the NFC part works
 
@@ -52,9 +64,10 @@ npm test           # API tests
 | Env var             | Default                   | Purpose                                                         |
 | ------------------- | ------------------------- | --------------------------------------------------------------- |
 | `PORT`              | `3000`                    | HTTP port                                                       |
-| `DATA_DIR`          | `./data`                  | SQLite database and generated push keys                         |
+| `DATA_DIR`          | `./data`                  | SQLite database, receipt photos and generated push keys         |
 | `PUBLIC_URL`        | the request's host        | Base URL used in tag links and QR codes, e.g. `https://home.example.com` |
 | `VAPID_SUBJECT`     | `mailto:admin@example.com` | Contact for push services; set it to your email                |
+| `ANTHROPIC_API_KEY` | unset (uses OCR)          | Optional: read receipts with Claude instead of Tesseract         |
 | `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` | generated into `DATA_DIR` | Web Push keys (optional)                  |
 
 ### Deploying
@@ -81,6 +94,10 @@ server/
   db.js      SQLite schema
   live.js    Server-Sent Events, so open apps update instantly
   push.js    Web Push notifications
+  upkeep.js  due dates for occasional and yearly chores
+  reminders.js  push reminders for upkeep, in waking hours
+  vehicles.js   car service status by miles and/or time
+  receipts.js   receipt reading (Tesseract OCR, or Claude) and parsing
 public/      the installable web app (no build step)
 test/        API tests (node --test)
 ```

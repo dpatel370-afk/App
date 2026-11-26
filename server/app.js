@@ -1,15 +1,20 @@
 import express from 'express';
 import { randomBytes, randomInt } from 'node:crypto';
+import { mkdir, unlink, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import QRCode from 'qrcode';
 import { tx } from './db.js';
+import { upkeepStatus } from './upkeep.js';
+import { currentOdometer, serviceStatus } from './vehicles.js';
+import { CATEGORIES } from './receipts.js';
 
 const PUBLIC_DIR = fileURLToPath(new URL('../public', import.meta.url));
 const MEMBER_COLORS = ['#2563eb', '#db2777', '#059669', '#d97706', '#7c3aed', '#0891b2'];
 const INVITE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const DEFAULT_GUARD_MINUTES = 30;
-const SLOT_GRACE_MINUTES = 60;
+const UPKEEP_GUARD_MINUTES = 60;
+const MAX_RECEIPT_BYTES = 8 * 1024 * 1024;
 
 class HttpError extends Error {
   constructor(status, message) {
@@ -50,6 +55,21 @@ function localClock(ts, tz) {
   return { date: `${parts.year}-${parts.month}-${parts.day}`, minutes: Number(parts.hour) * 60 + Number(parts.minute) };
 }
 
+function optionalInt(value, field, min, max) {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < min || n > max) throw new HttpError(400, `${field} must be a whole number from ${min} to ${max}`);
+  return n;
+}
+
+function toCents(value, field) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || Math.abs(n) > 1_000_000) throw new HttpError(400, `${field} must be an amount in dollars`);
+  return Math.round(n * 100);
+}
+
+const isDate = (v) => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v) && !Number.isNaN(Date.parse(v));
+
 const slotMinutes = (time) => Number(time.slice(0, 2)) * 60 + Number(time.slice(3, 5));
 
 /** Tiny fixed-window rate limiter for unauthenticated endpoints. */
@@ -63,11 +83,15 @@ function rateLimit({ windowMs, max }) {
   };
 }
 
-export function createApp({ db, live, push, publicUrl, clock = Date.now }) {
+export function createApp({ db, live, push, publicUrl, dataDir, readReceipt = null, clock = Date.now }) {
   const now = clock;
+  const receiptDir = dataDir && join(dataDir, 'receipts');
   const app = express();
   app.set('trust proxy', true);
-  app.use(express.json({ limit: '32kb' }));
+  // Receipt photos are the only large request bodies.
+  const smallJson = express.json({ limit: '32kb' });
+  const photoJson = express.json({ limit: `${Math.ceil((MAX_RECEIPT_BYTES * 4) / 3 / 1024 / 1024) + 1}mb` });
+  app.use((req, res, next) => (req.method === 'POST' && req.path === '/api/receipts' ? photoJson : smallJson)(req, res, next));
 
   const q = {
     memberByToken: db.prepare('SELECT m.* FROM sessions s JOIN members m ON m.id = s.member_id WHERE s.token = ?'),
@@ -93,6 +117,14 @@ export function createApp({ db, live, push, publicUrl, clock = Date.now }) {
     event: db.prepare('SELECT * FROM events WHERE id = ? AND household_id = ?'),
     insertEvent: db.prepare(`INSERT INTO events (id, household_id, member_id, tag_id, kind, message, meta, created_at)
                              VALUES (?, ?, ?, ?, ?, ?, ?, ?)`),
+    vehicles: db.prepare('SELECT * FROM vehicles WHERE household_id = ? ORDER BY created_at'),
+    vehicle: db.prepare('SELECT * FROM vehicles WHERE id = ? AND household_id = ?'),
+    vehicleServices: db.prepare('SELECT * FROM vehicle_services WHERE vehicle_id = ? ORDER BY created_at, name'),
+    vehicleLogs: db.prepare('SELECT * FROM vehicle_logs WHERE vehicle_id = ? ORDER BY done_at DESC, created_at DESC'),
+    vehicleLog: db.prepare(`SELECT l.* FROM vehicle_logs l JOIN vehicles v ON v.id = l.vehicle_id
+                            WHERE l.id = ? AND v.household_id = ?`),
+    receipts: db.prepare('SELECT * FROM receipts WHERE household_id = ? ORDER BY COALESCE(purchased_on, \'\') DESC, created_at DESC LIMIT 300'),
+    receipt: db.prepare('SELECT * FROM receipts WHERE id = ? AND household_id = ?'),
     insertItem: db.prepare(`INSERT INTO list_items (id, list_id, text, added_by, added_at) VALUES (?, ?, ?, ?, ?)`),
   };
 
@@ -124,11 +156,22 @@ export function createApp({ db, live, push, publicUrl, clock = Date.now }) {
 
   function serializeTag(t, tz = 'UTC') {
     const config = JSON.parse(t.config);
+    const lastEvent = serializeEvent(q.lastTagEvent.get(t.id));
     return {
-      ...t, config, notify: !!t.notify, lastEvent: serializeEvent(q.lastTagEvent.get(t.id)),
+      ...t, config, notify: !!t.notify, lastEvent,
       ...(config.slots?.length && { today: slotsToday(t.id, config, tz) }),
+      ...(t.type === 'upkeep' && { upkeep: upkeepStatus(config, lastEvent?.created_at, now()) }),
     };
   }
+
+  function serializeVehicle(v) {
+    const logs = q.vehicleLogs.all(v.id).map((l) => ({ ...l, services: JSON.parse(l.services) }));
+    const odometer = currentOdometer(logs);
+    const services = q.vehicleServices.all(v.id).map((s) => ({ ...s, status: serviceStatus(s, logs, odometer?.miles, now()) }));
+    return { ...v, odometer, services, logs: logs.slice(0, 100) };
+  }
+
+  const serializeReceipt = (r) => ({ ...r, items: JSON.parse(r.items), extracted: JSON.parse(r.extracted) });
 
   /** For a task with daily times: which of today's slots are done, in the household's local time. */
   function slotsToday(tagId, config, tz) {
@@ -183,7 +226,24 @@ export function createApp({ db, live, push, publicUrl, clock = Date.now }) {
       if (states.length > 12) throw new HttpError(400, 'A status tag can have at most 12 states');
       return { states };
     }
-    throw new HttpError(400, 'Tag type must be list, task or status');
+    if (type === 'upkeep') {
+      if (config.month != null) {
+        const month = optionalInt(config.month, 'Month', 1, 12);
+        const day = optionalInt(config.day, 'Day', 1, new Date(Date.UTC(2024, month, 0)).getUTCDate());
+        if (!day) throw new HttpError(400, 'Pick a day');
+        return { month, day };
+      }
+      const everyDays = optionalInt(config.everyDays, 'How often (days)', 1, 3 * 365);
+      if (!everyDays) throw new HttpError(400, 'Choose how often');
+      const since = Number(config.since);
+      return { everyDays, since: Number.isFinite(since) && since > 0 ? Math.min(since, now()) : now() };
+    }
+    if (type === 'vehicle') {
+      const vehicleId = text(config.vehicleId, 'Car');
+      if (!q.vehicle.get(vehicleId, householdId)) throw new HttpError(400, 'Unknown car');
+      return { vehicleId };
+    }
+    throw new HttpError(400, 'Unknown tag type');
   }
 
   function createMember(householdId, name) {
@@ -258,6 +318,11 @@ export function createApp({ db, live, push, publicUrl, clock = Date.now }) {
 
   app.get('/api/state', auth, (req, res) => {
     const h = q.household.get(req.householdId);
+    // Remember the household's time zone, so reminders go out at sensible local hours.
+    const tz = safeTimeZone(req.query.tz);
+    if (req.query.tz && tz === req.query.tz && h.timezone !== tz) {
+      db.prepare('UPDATE households SET timezone = ? WHERE id = ?').run(tz, h.id);
+    }
     const recentlyDone = now() - 24 * 3600_000;
     res.json({
       household: { id: h.id, name: h.name, inviteCode: h.invite_code },
@@ -266,6 +331,9 @@ export function createApp({ db, live, push, publicUrl, clock = Date.now }) {
       lists: q.lists.all(h.id),
       items: q.items.all(h.id, recentlyDone),
       tags: q.tags.all(h.id).map((t) => serializeTag(t, safeTimeZone(req.query.tz))),
+      vehicles: q.vehicles.all(h.id).map(serializeVehicle),
+      receipts: q.receipts.all(h.id).map(serializeReceipt),
+      receiptReader: readReceipt ? 'on' : 'off',
       events: q.events.all(h.id, 100).map(serializeEvent),
       vapidPublicKey: push.publicKey,
     });
@@ -455,6 +523,28 @@ export function createApp({ db, live, push, publicUrl, clock = Date.now }) {
       return res.json({ outcome: 'done', tag: serializeTag(tag), event, message: `${tag.name} logged` });
     }
 
+    if (tag.type === 'upkeep') {
+      const last = q.lastTagEvent.get(tag.id);
+      if (!req.body?.force && last && now() - last.created_at < UPKEEP_GUARD_MINUTES * 60_000) {
+        return res.json({
+          outcome: 'duplicate', tag: serializeTag(tag, tz),
+          message: `${tag.name} was already done`,
+          detail: `by ${last.member_id === member.id ? 'you' : memberName(last.member_id)}`,
+          since: last.created_at,
+        });
+      }
+      const event = logEvent(member, { tagId: tag.id, kind: 'upkeep_done', message: `did “${tag.name}”`, meta: { via } });
+      notify(member, tag, `${tag.icon} ${tag.name} — done`, `${member.name} took care of it`);
+      changed(req.householdId, 'tap');
+      return res.json({ outcome: 'done', tag: serializeTag(tag, tz), event, message: `${tag.name} ✓` });
+    }
+
+    if (tag.type === 'vehicle') {
+      // The car tag opens that car's log form; nothing is recorded until it's filled in.
+      if (!q.vehicle.get(config.vehicleId, req.householdId)) throw new HttpError(409, 'The car for this tag was deleted');
+      return res.json({ outcome: 'vehicle', vehicleId: config.vehicleId, tag: serializeTag(tag, tz) });
+    }
+
     // status: advance to the next state, wrapping around.
     const prev = tag.state;
     const next = (prev + 1) % config.states.length;
@@ -508,13 +598,232 @@ export function createApp({ db, live, push, publicUrl, clock = Date.now }) {
         db.prepare('DELETE FROM list_items WHERE id = ? AND done_at IS NULL').run(event.meta.itemId);
       } else if (event.kind === 'status_set' && event.tag_id) {
         db.prepare('UPDATE tags SET state = ? WHERE id = ? AND state = ?').run(event.meta.prev, event.tag_id, event.meta.next);
-      } else if (event.kind !== 'task_done') {
+      } else if (event.kind !== 'task_done' && event.kind !== 'upkeep_done') {
         throw new HttpError(400, 'This activity cannot be undone');
       }
       db.prepare('DELETE FROM events WHERE id = ?').run(event.id);
     });
     changed(req.householdId, 'undo');
     res.json({ ok: true });
+  });
+
+  // ---------- cars ----------
+
+  function validateServices(list) {
+    if (!Array.isArray(list)) return [];
+    if (list.length > 30) throw new HttpError(400, 'A car can track at most 30 things');
+    return list.map((s) => ({
+      id: typeof s?.id === 'string' ? s.id : null,
+      name: text(s?.name, 'Service name', 40),
+      every_miles: optionalInt(s?.every_miles, 'Miles between services', 100, 300_000),
+      every_months: optionalInt(s?.every_months, 'Months between services', 1, 120),
+    }));
+  }
+
+  const insertService = db.prepare(`INSERT INTO vehicle_services (id, vehicle_id, name, every_miles, every_months, created_at)
+                                    VALUES (?, ?, ?, ?, ?, ?)`);
+  const insertLog = db.prepare(`INSERT INTO vehicle_logs (id, vehicle_id, member_id, title, services, miles, receipt_id, done_at, created_at)
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+  const insertReceipt = db.prepare(`INSERT INTO receipts (id, household_id, vehicle_id, member_id, image, status, reader, merchant,
+                                    purchased_on, total_cents, items, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+
+  function vehicleOr404(req) {
+    const v = q.vehicle.get(req.params.id, req.householdId);
+    if (!v) throw new HttpError(404, 'Car not found');
+    return v;
+  }
+
+  app.post('/api/vehicles', auth, (req, res) => {
+    const name = text(req.body.name, 'Car name', 40);
+    const services = validateServices(req.body.services);
+    const miles = optionalInt(req.body.miles, 'Mileage', 0, 2_000_000);
+    const id = newId();
+    tx(db, () => {
+      db.prepare('INSERT INTO vehicles (id, household_id, name, icon, created_at) VALUES (?, ?, ?, ?, ?)')
+        .run(id, req.householdId, name, optionalText(req.body.icon, '🚗', 8), now());
+      services.forEach((s, i) => insertService.run(newId(), id, s.name, s.every_miles, s.every_months, now() + i));
+      if (miles != null) insertLog.run(newId(), id, req.member.id, 'Starting mileage', '[]', miles, null, now(), now());
+      logEvent(req.member, { kind: 'car_added', message: `added the ${name}` });
+    });
+    changed(req.householdId, 'vehicle');
+    res.status(201).json({ id });
+  });
+
+  app.patch('/api/vehicles/:id', auth, (req, res) => {
+    const v = vehicleOr404(req);
+    tx(db, () => {
+      db.prepare('UPDATE vehicles SET name = ?, icon = ? WHERE id = ?').run(
+        req.body.name === undefined ? v.name : text(req.body.name, 'Car name', 40), optionalText(req.body.icon, v.icon, 8), v.id);
+      if (req.body.services) {
+        const services = validateServices(req.body.services);
+        const existing = new Set(q.vehicleServices.all(v.id).map((s) => s.id));
+        const keep = new Set();
+        services.forEach((s, i) => {
+          if (s.id && existing.has(s.id)) {
+            keep.add(s.id);
+            db.prepare('UPDATE vehicle_services SET name = ?, every_miles = ?, every_months = ? WHERE id = ?')
+              .run(s.name, s.every_miles, s.every_months, s.id);
+          } else {
+            insertService.run(newId(), v.id, s.name, s.every_miles, s.every_months, now() + i);
+          }
+        });
+        for (const id of existing) if (!keep.has(id)) db.prepare('DELETE FROM vehicle_services WHERE id = ?').run(id);
+      }
+    });
+    changed(req.householdId, 'vehicle');
+    res.json({ ok: true });
+  });
+
+  app.delete('/api/vehicles/:id', auth, (req, res) => {
+    const v = vehicleOr404(req);
+    tx(db, () => {
+      for (const t of q.tags.all(req.householdId)) {
+        if (t.type === 'vehicle' && JSON.parse(t.config).vehicleId === v.id) db.prepare('DELETE FROM tags WHERE id = ?').run(t.id);
+      }
+      db.prepare('DELETE FROM vehicles WHERE id = ?').run(v.id);
+    });
+    changed(req.householdId, 'vehicle');
+    res.json({ ok: true });
+  });
+
+  /** Log a visit: services done and/or the odometer, optionally with what it cost. */
+  app.post('/api/vehicles/:id/logs', auth, (req, res) => {
+    const v = vehicleOr404(req);
+    const known = new Map(q.vehicleServices.all(v.id).map((s) => [s.id, s]));
+    const serviceIds = Array.isArray(req.body.services) ? [...new Set(req.body.services)] : [];
+    if (serviceIds.some((id) => !known.has(id))) throw new HttpError(400, 'Unknown service for this car');
+    const other = optionalText(req.body.other, '', 60);
+    const miles = optionalInt(req.body.miles, 'Mileage', 0, 2_000_000);
+    if (!serviceIds.length && !other && miles == null) throw new HttpError(400, 'Pick what was done, or enter the mileage');
+    const cost = req.body.cost === undefined || req.body.cost === null || req.body.cost === '' ? null : toCents(req.body.cost, 'Cost');
+    let receiptId = null;
+    if (req.body.receiptId) {
+      if (!q.receipt.get(String(req.body.receiptId), req.householdId)) throw new HttpError(400, 'Unknown receipt');
+      receiptId = String(req.body.receiptId);
+    }
+    const tz = q.household.get(req.householdId).timezone ?? 'UTC';
+    const today = localClock(now(), tz).date;
+    const date = isDate(req.body.date) ? req.body.date : today;
+    if (date > today) throw new HttpError(400, 'That date is in the future');
+    const doneAt = date === today ? now() : Date.parse(`${date}T12:00:00Z`);
+    const title = [...serviceIds.map((id) => known.get(id).name), other].filter(Boolean).join(', ') || 'Mileage update';
+
+    const id = newId();
+    tx(db, () => {
+      if (cost != null && !receiptId) {
+        // A cost typed in by hand still counts toward spending, as a receipt without a photo.
+        receiptId = newId();
+        insertReceipt.run(receiptId, req.householdId, v.id, req.member.id, null, 'saved', 'manual', null, date, cost,
+          JSON.stringify([{ description: title, category: 'Labor & service', amount_cents: cost }]), now());
+      }
+      if (receiptId) db.prepare('UPDATE receipts SET vehicle_id = COALESCE(vehicle_id, ?) WHERE id = ?').run(v.id, receiptId);
+      insertLog.run(id, v.id, req.member.id, title, JSON.stringify(serviceIds), miles, receiptId, doneAt, now());
+      logEvent(req.member, {
+        kind: 'car_log',
+        message: `logged ${title}${miles != null ? ` at ${miles.toLocaleString('en-US')} mi` : ''} on the ${v.name}`,
+        meta: { vehicleId: v.id, logId: id },
+      });
+    });
+    changed(req.householdId, 'vehicle');
+    res.status(201).json({ id });
+  });
+
+  app.delete('/api/vehicle-logs/:id', auth, (req, res) => {
+    const log = q.vehicleLog.get(req.params.id, req.householdId);
+    if (!log) throw new HttpError(404, 'Entry not found');
+    db.prepare('DELETE FROM vehicle_logs WHERE id = ?').run(log.id);
+    changed(req.householdId, 'vehicle');
+    res.json({ ok: true });
+  });
+
+  // ---------- receipts ----------
+
+  /** Upload a photo; it's read in the background and lands in 'review' for a person to check. */
+  app.post('/api/receipts', auth, async (req, res, next) => {
+    try {
+      if (!receiptDir) throw new HttpError(503, 'Receipt storage is not set up');
+      const match = /^(?:data:image\/(?:jpeg|png);base64,)?([A-Za-z0-9+/=]+)$/.exec(String(req.body.image ?? ''));
+      if (!match) throw new HttpError(400, 'Send the receipt as a JPEG or PNG photo');
+      const bytes = Buffer.from(match[1], 'base64');
+      const isJpeg = bytes[0] === 0xff && bytes[1] === 0xd8;
+      const isPng = bytes.subarray(0, 4).toString('hex') === '89504e47';
+      if (!isJpeg && !isPng) throw new HttpError(400, 'Send the receipt as a JPEG or PNG photo');
+      if (bytes.length > MAX_RECEIPT_BYTES) throw new HttpError(413, 'That photo is too large');
+      let vehicle = null;
+      if (req.body.vehicleId) {
+        vehicle = q.vehicle.get(String(req.body.vehicleId), req.householdId);
+        if (!vehicle) throw new HttpError(400, 'Unknown car');
+      }
+
+      const id = newId();
+      const file = `${id}.${isJpeg ? 'jpg' : 'png'}`;
+      await mkdir(receiptDir, { recursive: true });
+      await writeFile(join(receiptDir, file), bytes);
+      insertReceipt.run(id, req.householdId, vehicle?.id ?? null, req.member.id, file, readReceipt ? 'reading' : 'review',
+        readReceipt ? null : 'manual', null, null, null, '[]', now());
+      changed(req.householdId, 'receipt');
+      res.status(201).json({ id });
+
+      if (readReceipt) {
+        const services = vehicle ? q.vehicleServices.all(vehicle.id) : [];
+        readReceipt(join(receiptDir, file), { services })
+          .then((r) => {
+            db.prepare(`UPDATE receipts SET status = 'review', reader = ?, merchant = ?, purchased_on = ?, total_cents = ?,
+                        items = ?, extracted = ? WHERE id = ? AND status = 'reading'`)
+              .run(r.reader, r.merchant?.slice(0, 80) ?? null, isDate(r.date) ? r.date : null, r.total_cents ?? null,
+                JSON.stringify(r.items.slice(0, 100)), JSON.stringify({ odometer: r.odometer ?? null, services: r.services ?? [] }), id);
+          })
+          .catch((err) => {
+            console.warn('receipt reading failed:', err.message);
+            db.prepare(`UPDATE receipts SET status = 'review', reader = 'failed' WHERE id = ? AND status = 'reading'`).run(id);
+          })
+          .finally(() => changed(req.householdId, 'receipt'));
+      }
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/receipts/:id/image', auth, (req, res) => {
+    const r = q.receipt.get(req.params.id, req.householdId);
+    if (!r?.image) throw new HttpError(404, 'No photo for this receipt');
+    res.set('Cache-Control', 'private, max-age=86400').sendFile(join(receiptDir, r.image));
+  });
+
+  /** Save the checked (and maybe corrected) receipt. */
+  app.patch('/api/receipts/:id', auth, (req, res) => {
+    const r = q.receipt.get(req.params.id, req.householdId);
+    if (!r) throw new HttpError(404, 'Receipt not found');
+    const items = (Array.isArray(req.body.items) ? req.body.items : []).slice(0, 100).map((i) => ({
+      description: text(i?.description, 'Item description', 80),
+      category: CATEGORIES.includes(i?.category) ? i.category : 'Other',
+      amount_cents: toCents(i?.amount, 'Item amount'),
+    }));
+    const total = req.body.total === undefined || req.body.total === null || req.body.total === ''
+      ? items.reduce((sum, i) => sum + i.amount_cents, 0) : toCents(req.body.total, 'Total');
+    let vehicleId = r.vehicle_id;
+    if (req.body.vehicleId !== undefined) {
+      vehicleId = req.body.vehicleId ? q.vehicle.get(String(req.body.vehicleId), req.householdId)?.id : null;
+      if (req.body.vehicleId && !vehicleId) throw new HttpError(400, 'Unknown car');
+    }
+    db.prepare(`UPDATE receipts SET status = 'saved', merchant = ?, purchased_on = ?, total_cents = ?, items = ?, vehicle_id = ?
+                WHERE id = ?`).run(optionalText(req.body.merchant, null, 80), isDate(req.body.date) ? req.body.date : null,
+      total, JSON.stringify(items), vehicleId, r.id);
+    changed(req.householdId, 'receipt');
+    res.json({ ok: true });
+  });
+
+  app.delete('/api/receipts/:id', auth, async (req, res, next) => {
+    try {
+      const r = q.receipt.get(req.params.id, req.householdId);
+      if (!r) throw new HttpError(404, 'Receipt not found');
+      db.prepare('DELETE FROM receipts WHERE id = ?').run(r.id);
+      if (r.image) await unlink(join(receiptDir, r.image)).catch(() => {});
+      changed(req.householdId, 'receipt');
+      res.json({ ok: true });
+    } catch (err) {
+      next(err);
+    }
   });
 
   // ---------- push ----------

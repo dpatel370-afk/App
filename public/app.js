@@ -1,5 +1,8 @@
 // TapHouse client: a dependency-free single-page app.
 
+import { captureUpkeep, openIdeas, renderUpkeep, scheduleText, upkeepConfig, upkeepFields, upkeepRow, upkeepTags } from './upkeep.js';
+import { carAlerts, openLogSheet, renderCar, selectCar } from './car.js';
+
 const $ = (sel, root = document) => root.querySelector(sel);
 const app = $('#app');
 const tabs = $('#tabs');
@@ -24,6 +27,7 @@ const TEMPLATES = [
   { icon: '🪴', name: 'Watered plants', type: 'task', intervalHours: 72, guardMinutes: 60 },
   { icon: '👕', name: 'Laundry', type: 'status', states: ['Washing', 'In the dryer', 'Ready to fold', 'Put away'] },
   { icon: '🍽️', name: 'Dishwasher', type: 'status', states: ['Dirty', 'Running', 'Clean — unload me'] },
+  { icon: '🧹', name: 'Upkeep chore', type: 'upkeep', everyDays: 30, notify: false },
   { icon: '✨', name: 'Custom tag', type: 'task', intervalHours: 0, guardMinutes: 30 },
 ];
 
@@ -159,7 +163,7 @@ function render() {
   const active = document.activeElement;
   const keep = active?.id && app.contains(active) ? { id: active.id, value: active.value, pos: active.selectionStart } : null;
 
-  ({ home: renderHome, lists: renderLists, activity: renderActivity, setup: renderSetup }[tab] ?? renderHome)();
+  ({ home: renderHome, lists: renderLists, upkeep: renderUpkeep, car: renderCar, activity: renderActivity, setup: renderSetup }[tab] ?? renderHome)();
 
   if (keep) {
     const el = document.getElementById(keep.id);
@@ -254,6 +258,14 @@ async function performTap(tagId, { force = false, fromApp = false } = {}) {
   try {
     const res = await api(`/api/tags/${tagId}/tap`, { body: { force, via: fromApp ? 'app' : 'tag', tz: TZ } });
     await refresh();
+    if (res.outcome === 'vehicle') {
+      // A car tag opens that car's log form rather than recording anything itself.
+      selectCar(res.vehicleId);
+      if (location.hash !== '#car') history.replaceState(null, '', '/#car');
+      render();
+      openLogSheet(res.vehicleId);
+      return;
+    }
     // In-app taps that succeed just toast; anything needing attention gets the full screen.
     if (fromApp && res.outcome === 'done') toast(res.message, { label: 'Undo', run: () => undo(res.event.id) });
     else tapResult = { ...res, tagId };
@@ -343,7 +355,9 @@ function renderHome() {
     .sort((a, b) => a.s.rank - b.s.rank || (a.t.lastEvent?.created_at ?? 0) - (b.t.lastEvent?.created_at ?? 0));
   const statuses = state.tags.filter((t) => t.type === 'status');
   const openByList = state.lists.map((l) => ({ l, n: state.items.filter((i) => i.list_id === l.id && !i.done_at).length }));
-  const overdue = tasks.filter((x) => x.s.rank === 0).length;
+  const upkeepDue = upkeepTags().filter((t) => t.upkeep.state === 'overdue' || t.upkeep.state === 'due');
+  const cars = carAlerts();
+  const overdue = tasks.filter((x) => x.s.rank === 0).length + upkeepDue.filter((t) => t.upkeep.state === 'overdue').length;
 
   app.innerHTML = `
     <div class="row"><h1 class="grow">${esc(state.household.name)}</h1>
@@ -388,6 +402,17 @@ function renderHome() {
       </div>`;
     }).join('')}</div>` : ''}
 
+    ${upkeepDue.length ? `<div class="row"><h2 class="grow">Upkeep due</h2><a class="small" href="#upkeep">See all →</a></div>
+      <div class="card">${upkeepDue.slice(0, 5).map(upkeepRow).join('')}</div>` : ''}
+
+    ${cars.services.length || cars.toCheck ? `<div class="row"><h2 class="grow">Car</h2><a class="small" href="#car">Open →</a></div>
+      <a class="card tile" href="#car" style="display:block;text-decoration:none;color:inherit">
+        ${cars.services.map((a) => `<div class="row" style="margin:2px 0"><span>${esc(a.vehicle.icon)}</span>
+          <span class="grow">${state.vehicles.length > 1 ? `<b>${esc(a.vehicle.name)}</b> · ` : ''}${esc(a.text)}</span>
+          <span class="pill ${a.overdue ? 'danger' : 'warn'}">${a.overdue ? 'Overdue' : 'Soon'}</span></div>`).join('')}
+        ${cars.toCheck ? `<div class="row" style="margin:2px 0"><span>🧾</span><span class="grow">${cars.toCheck} receipt${cars.toCheck === 1 ? '' : 's'} to check</span></div>` : ''}
+      </a>` : ''}
+
     <h2>Lists</h2>
     <div class="cards two">${openByList.map(({ l, n }) => `
       <a class="card tile row" href="#lists" data-list="${esc(l.id)}" style="text-decoration:none;color:inherit">
@@ -397,7 +422,7 @@ function renderHome() {
         ${n ? `<span class="badge">${n}</span>` : ''}
       </a>`).join('')}</div>
 
-    ${state.events.length ? `<h2>Latest</h2><div class="card feed">${state.events.slice(0, 4).map(eventRow).join('')}</div>` : ''}`;
+    ${state.events.length ? `<div class="row"><h2 class="grow">Latest</h2><a class="small" href="#activity">All activity →</a></div><div class="card feed">${state.events.slice(0, 4).map(eventRow).join('')}</div>` : ''}`;
 
   $('#first-tag')?.addEventListener('click', () => openTagEditor());
   $('#add-tag')?.addEventListener('click', () => openTagEditor());
@@ -464,7 +489,7 @@ function itemRow(i) {
 
 // ---------- activity ----------
 
-const UNDOABLE = new Set(['list_add', 'task_done', 'status_set']);
+const UNDOABLE = new Set(['list_add', 'task_done', 'status_set', 'upkeep_done']);
 
 function eventRow(e) {
   const tag = e.tag_id && state.tags.find((t) => t.id === e.tag_id);
@@ -495,11 +520,13 @@ function renderActivity() {
 
 // ---------- setup ----------
 
-const TYPE_LABEL = { list: 'Adds to a list', task: 'Logs a task', status: 'Cycles a status' };
+const TYPE_LABEL = { list: 'Adds to a list', task: 'Logs a task', status: 'Cycles a status', upkeep: 'Upkeep chore', vehicle: 'Opens a car log' };
 
 function describeTag(t) {
   if (t.type === 'list') return `Adds “${t.config.item}” to ${state.lists.find((l) => l.id === t.config.listId)?.name ?? 'a deleted list'}`;
   if (t.type === 'task' && t.config.slots?.length) return `Daily at ${t.config.slots.map((sl) => `${slotClock(sl.time)} (${sl.name})`).join(', ')}`;
+  if (t.type === 'upkeep') return `Upkeep · ${scheduleText(t.config)}`;
+  if (t.type === 'vehicle') return `Opens the log for the ${state.vehicles.find((v) => v.id === t.config.vehicleId)?.name ?? 'deleted car'}`;
   if (t.type === 'task') return t.config.intervalHours ? `Logs a task · repeats every ${duration(t.config.intervalHours * 3600_000)}` : 'Logs a task';
   return t.config.states.join(' → ');
 }
@@ -579,11 +606,16 @@ function openSheet(html) {
 const closeSheet = () => sheet.close();
 sheet.addEventListener('click', (e) => { if (e.target === sheet) closeSheet(); });
 
-function openTagEditor(existing) {
+const DRAFT_DEFAULTS = {
+  notify: true, item: '', intervalHours: 0, guardMinutes: 30, states: ['Started', 'Done'], slots: [],
+  everyDays: 30, month: null, day: 1, lastDone: 'unsure',
+};
+
+function openTagEditor(existing, preset = null) {
   const editing = !!existing;
   let draft = existing
-    ? { slots: [], ...existing, ...existing.config }
-    : null;
+    ? { ...DRAFT_DEFAULTS, lastDone: null, ...existing, ...existing.config }
+    : preset ? { ...DRAFT_DEFAULTS, icon: '🧹', name: '', listId: state.lists[0]?.id, notify: preset.type !== 'upkeep', ...preset } : null;
   if (draft) draft.useSlots = draft.slots.length > 0;
 
   const draw = () => {
@@ -595,10 +627,10 @@ function openTagEditor(existing) {
       sheetBody.querySelectorAll('[data-template]').forEach((b) => {
         b.onclick = () => {
           const t = TEMPLATES[b.dataset.template];
-          draft = { notify: true, listId: state.lists[0]?.id, item: '', intervalHours: 0, guardMinutes: 30, states: ['Started', 'Done'], slots: [], ...t };
+          draft = { ...DRAFT_DEFAULTS, listId: state.lists[0]?.id, ...t };
           draft.slots = draft.slots.map((sl) => ({ ...sl }));
           draft.useSlots = draft.slots.length > 0;
-          if (t.name === 'Custom tag') draft.name = '';
+          if (t.name === 'Custom tag' || t.name === 'Upkeep chore') draft.name = '';
           draw();
         };
       });
@@ -614,7 +646,7 @@ function openTagEditor(existing) {
         </div>
         <label>When someone taps it</label>
         <div class="segmented" role="group">
-          ${['list', 'task', 'status'].map((ty) => `<button type="button" data-type="${ty}" aria-pressed="${draft.type === ty}" ${editing ? 'disabled' : ''}>${TYPE_LABEL[ty]}</button>`).join('')}
+          ${(draft.type === 'vehicle' ? ['vehicle'] : ['list', 'task', 'status', 'upkeep']).map((ty) => `<button type="button" data-type="${ty}" aria-pressed="${draft.type === ty}" ${editing ? 'disabled' : ''}>${TYPE_LABEL[ty]}</button>`).join('')}
         </div>
         ${draft.type === 'list' ? `
           <label for="t-item">Item to add</label><input id="t-item" value="${esc(draft.item)}" maxlength="80" required placeholder="e.g. Milk">
@@ -640,13 +672,15 @@ function openTagEditor(existing) {
           <select id="t-guard">${[[0, 'Never warn'], [5, '5 minutes'], [30, '30 minutes'], [60, '1 hour'], [120, '2 hours'], [240, '4 hours'], [480, '8 hours']]
             .map(([v, l]) => `<option value="${v}" ${Number(draft.guardMinutes) === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
           <p class="hint">Stops double doses: a second tap inside this window asks before logging it again.</p>` : ''}
+        ${draft.type === 'upkeep' ? upkeepFields(draft, editing) : ''}
+        ${draft.type === 'vehicle' ? '<p class="hint">Tapping it opens the maintenance log for this car. Manage the car itself from the Car tab.</p>' : ''}
         ${draft.type === 'status' ? `
           <label for="t-states">States, one per line (each tap moves to the next)</label>
           <textarea id="t-states">${esc(draft.states.join('\n'))}</textarea>` : ''}
         <label class="check" style="margin-top:16px"><input type="checkbox" id="t-notify" ${draft.notify ? 'checked' : ''}> Send a notification to the others when tapped</label>
         <div class="error" id="t-error"></div>
         <div class="stack" style="margin-top:16px">
-          <button class="block">${editing ? 'Save changes' : 'Save and write to a tag'}</button>
+          <button class="block">${editing ? 'Save changes' : draft.type === 'upkeep' ? 'Add to Upkeep' : 'Save and write to a tag'}</button>
           ${editing ? '<button type="button" class="danger block" id="t-delete">Delete tag</button>' : ''}
         </div>
       </form>`);
@@ -665,7 +699,9 @@ function openTagEditor(existing) {
         }
       }
       if ($('#t-states')) draft.states = $('#t-states').value.split('\n').map((s) => s.trim()).filter(Boolean);
+      if ($('#u-every')) captureUpkeep(draft);
     };
+    $('#u-every')?.addEventListener('change', () => { capture(); draw(); });
     sheetBody.querySelectorAll('[data-type]').forEach((b) => { b.onclick = () => { capture(); draft.type = b.dataset.type; draw(); }; });
     $('#t-interval')?.addEventListener('change', () => {
       capture();
@@ -688,12 +724,19 @@ function openTagEditor(existing) {
         : draft.type === 'task' ? (draft.useSlots
           ? { guardMinutes: draft.guardMinutes, slots: draft.slots.filter((sl) => sl.name || sl.time) }
           : { intervalHours: draft.intervalHours, guardMinutes: draft.guardMinutes })
-          : { states: draft.states };
+          : draft.type === 'upkeep' ? upkeepConfig(draft)
+            : draft.type === 'vehicle' ? { vehicleId: draft.vehicleId }
+              : { states: draft.states };
       const body = { name: draft.name, icon: draft.icon, type: draft.type, config, notify: draft.notify };
       try {
         if (editing) {
           await api(`/api/tags/${existing.id}`, { method: 'PATCH', body });
           closeSheet();
+        } else if (draft.type === 'upkeep') {
+          // Upkeep chores don't need a sticker; one can be written later from Setup.
+          await api('/api/tags', { body });
+          closeSheet();
+          toast(`Added to Upkeep: ${draft.name}`);
         } else {
           const { id } = await api('/api/tags', { body });
           await refresh();
@@ -826,3 +869,5 @@ document.addEventListener('click', async (e) => {
 
 initServiceWorker();
 route();
+
+export { $, app, state, api, refresh, render, toast, openSheet, closeSheet, esc, timeAgo, nameOf, openProgrammer, openTagEditor, openIdeas, TOKEN_KEY };

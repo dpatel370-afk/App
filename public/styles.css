@@ -117,7 +117,7 @@ label.check input { width: 22px; height: 22px; min-height: 0; }
 .hint { font-size: .82rem; color: var(--muted); margin-top: 4px; }
 .error { color: var(--danger); font-size: .9rem; margin-top: 8px; }
 
-.segmented { display: grid; grid-auto-flow: column; gap: 6px; }
+.segmented { display: grid; grid-template-columns: repeat(auto-fit, minmax(96px, 1fr)); gap: 6px; }
 .segmented button { background: var(--line); color: var(--text); font-size: .88rem; padding: 8px; }
 .segmented button[aria-pressed="true"] { background: var(--accent); color: #fff; }
 @media (prefers-color-scheme: dark) { .segmented button[aria-pressed="true"] { color: #042f2e; } }
@@ -146,7 +146,7 @@ label.check input { width: 22px; height: 22px; min-height: 0; }
 
 #tabs {
   position: fixed; bottom: 0; left: 0; right: 0; z-index: 10;
-  display: grid; grid-template-columns: repeat(4, 1fr);
+  display: grid; grid-template-columns: repeat(5, 1fr);
   background: color-mix(in srgb, var(--card) 92%, transparent);
   backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
   border-top: 1px solid var(--line);
@@ -206,3 +206,16 @@ dialog::backdrop { background: rgb(0 0 0 / .45); }
 .hero { text-align: center; margin: 6vh 0 24px; }
 .hero .logo { font-size: 3.2rem; }
 .empty { text-align: center; padding: 24px 12px; color: var(--muted); }
+
+.wrap-chips { flex-wrap: wrap; overflow: visible; }
+.receipt-row {
+  width: 100%; background: transparent; color: inherit; font-weight: 400; border-radius: 0;
+  justify-content: flex-start; text-align: left; padding: 10px 0; min-height: 0;
+}
+.receipt-thumb { display: block; max-height: 220px; max-width: 100%; margin: 4px auto 8px; border-radius: 10px; border: 1px solid var(--line); }
+.bars { display: grid; gap: 8px; margin-top: 12px; }
+.bar-row { display: grid; grid-template-columns: minmax(0, 9rem) 1fr 5.5rem; gap: 8px; align-items: center; }
+.bar { height: 10px; background: var(--line); border-radius: 999px; overflow: hidden; }
+.bar > span { display: block; height: 100%; background: var(--accent); border-radius: 999px; }
+.svc-row input, .ri-row input, .ri-row select { min-height: 40px; }
+.svc-row .svc-miles, .svc-row .svc-months { width: 0; flex: 1; }
