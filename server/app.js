@@ -83,7 +83,7 @@ function rateLimit({ windowMs, max }) {
   };
 }
 
-export function createApp({ db, live, push, publicUrl, dataDir, readReceipt = null, clock = Date.now }) {
+export function createApp({ db, live, push, publicUrl, dataDir, readReceipt = null, clock = Date.now, version = String(Date.now()) }) {
   const now = clock;
   const receiptDir = dataDir && join(dataDir, 'receipts');
   const app = express();
@@ -334,6 +334,7 @@ export function createApp({ db, live, push, publicUrl, dataDir, readReceipt = nu
       vehicles: q.vehicles.all(h.id).map(serializeVehicle),
       receipts: q.receipts.all(h.id).map(serializeReceipt),
       receiptReader: readReceipt ? 'on' : 'off',
+      version,
       events: q.events.all(h.id, 100).map(serializeEvent),
       vapidPublicKey: push.publicKey,
     });

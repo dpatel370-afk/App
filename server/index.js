@@ -19,6 +19,8 @@ const app = createApp({
   publicUrl: process.env.PUBLIC_URL,
   dataDir,
   readReceipt: createReceiptReader(),
+  // Changes on every deploy, so open apps know to reload.
+  version: process.env.RAILWAY_GIT_COMMIT_SHA ?? String(Date.now()),
 });
 
 createReminders({ db, push }).start();

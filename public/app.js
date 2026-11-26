@@ -93,8 +93,13 @@ async function api(path, { method, body } = {}) {
   return data;
 }
 
+let loadedVersion = null;
+
 async function refresh() {
   state = await api(`/api/state?tz=${encodeURIComponent(TZ)}`);
+  // A new deploy: reload to pick up the new app, unless someone is mid-way through a form.
+  if (loadedVersion && state.version !== loadedVersion && !sheet.open) location.reload();
+  loadedVersion ??= state.version;
   return state;
 }
 
